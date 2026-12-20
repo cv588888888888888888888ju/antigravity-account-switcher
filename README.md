@@ -1,5 +1,7 @@
 # antigravity-account-switcher (`agprof`)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 In-app account switcher for **Antigravity (Gemini desktop client)** on Linux — injects a "切换账号" (Switch Account) section into **Settings → Account** via CDP and swaps accounts by replacing the GNOME Keyring `refresh_token` snapshot without signing out.
 
 在 Linux 下为 **Antigravity（Gemini 桌面客户端）** 的「设置 → 账户」页注入一键切号区块，通过 GNOME Keyring **RT（`refresh_token`）令牌直换**实现免重新登录切号，会话数据与主目录保持不变。
@@ -127,4 +129,4 @@ systemctl --user start agprof-inject.service
 
 ## License
 
-[MIT](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)
