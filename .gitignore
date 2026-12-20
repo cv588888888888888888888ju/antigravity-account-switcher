@@ -1,0 +1,11 @@
+tokens/
+daemon/
+profiles/
+run/
+logs/
+backups/
+profiles.tsv
+config.env
+install.stamp
+*.log
+.DS_Store

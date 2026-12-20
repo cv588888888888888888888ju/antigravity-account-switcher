@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# agprof-gui — 桌面入口用的启动器：以当前用户主目录（HOME）启动 Antigravity。
+# 当前模型使用 RT 令牌直换：切号由 agprofd 替换 keyring 中的令牌快照并重启应用，不再按 HOME 隔离。
+# 契约：README.md §4 / §5。
+set -uo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="${AGPROF_ROOT:-$(cd "$(dirname "$SELF")" && pwd)}"
+export AGPROF_ROOT="$ROOT"
+
+if [ -r "$ROOT/config.env" ]; then
+  set -a
+  . "$ROOT/config.env"
+  set +a
+fi
+
+AGPROF_BIN="${AGPROF_BIN:-$HOME/.local/opt/antigravity/antigravity}"
+AGPROF_PROXY="${AGPROF_PROXY:-}"
+NO_PROXY_LIST="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+if pgrep -x antigravity >/dev/null 2>&1; then
+  printf 'agprof: Antigravity 已经在运行；要换账号请在「设置 → 账户」里用「切换账号」区块\n' >&2
+  exit 0
+fi
+
+if [ -n "$AGPROF_PROXY" ]; then
+  all_proxy="${AGPROF_PROXY/#http:/socks5:}"
+  exec env \
+    http_proxy="$AGPROF_PROXY" \
+    https_proxy="$AGPROF_PROXY" \
+    all_proxy="$all_proxy" \
+    no_proxy="$NO_PROXY_LIST" \
+    "$AGPROF_BIN" --proxy-server="$AGPROF_PROXY" --remote-debugging-port=0 "$@"
+else
+  exec "$AGPROF_BIN" --remote-debugging-port=0 "$@"
+fi

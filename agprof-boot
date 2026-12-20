@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# agprof-boot — systemd 用户单元 agprof-inject.service 的入口：
+# 先起本地切换服务（agprofd，127.0.0.1），再常驻注入器（inject.js）。
+# 契约：README.md §6。只碰 127.0.0.1；不启动、不重启任何 Antigravity 实例。
+set -uo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="${AGPROF_ROOT:-$(cd "$(dirname "$SELF")" && pwd)}"
+export AGPROF_ROOT="$ROOT"
+PORT="${AGPROF_DAEMON_PORT:-47831}"
+LOG="$ROOT/logs"
+mkdir -p "$LOG" "$ROOT/daemon" "$ROOT/run"
+
+port_busy() { ( exec 3<>"/dev/tcp/127.0.0.1/${PORT}" ) 2>/dev/null; }
+
+DAEMON_PID=""
+if port_busy; then
+  printf 'agprof-boot: 127.0.0.1:%s 已在监听，复用已有服务\n' "$PORT" >>"$LOG/boot.log"
+else
+  node "$ROOT/agprofd.mjs" --root "$ROOT" --port "$PORT" >>"$LOG/agprofd.log" 2>&1 &
+  DAEMON_PID=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if port_busy; then break; fi
+    sleep 0.2
+  done
+fi
+
+cleanup() { [ -n "$DAEMON_PID" ] && kill "$DAEMON_PID" 2>/dev/null; }
+trap cleanup EXIT TERM INT
+
+node "$ROOT/inject.js" --root "$ROOT" >>"$LOG/inject.log" 2>&1 &
+INJ_PID=$!
+wait "$INJ_PID"

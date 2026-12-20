@@ -1,0 +1,541 @@
+#!/usr/bin/env bash
+# agprof — Antigravity 多账号（按 HOME 隔离）命令行
+# 契约：README.md §2（命令表）§3（文件布局 / profiles.tsv 字段）§3.2（会话共享）§4（切换语义）
+set -uo pipefail
+export LC_ALL=C.UTF-8
+
+AGPROF_VERSION="0.4.0"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="${AGPROF_ROOT:-$(cd "$(dirname "$SELF")" && pwd)}"
+REG="${ROOT}/profiles.tsv"
+
+die()  { printf 'agprof: %s\n' "$*" >&2; exit 1; }
+note() { [ "${AGPROF_QUIET:-0}" = 1 ] || printf '%s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------- config
+CONFIG_FILE="${ROOT}/config.env"
+if [ -r "$CONFIG_FILE" ]; then . "$CONFIG_FILE"; fi
+
+AGPROF_BIN="${AGPROF_BIN:-$HOME/.local/opt/antigravity/antigravity}"
+AGPROF_PROXY="${AGPROF_PROXY:-}"
+: "${AGPROF_DISPLAY:=}"
+: "${AGPROF_LAUNCH_TIMEOUT:=90}"
+
+resolve_bin() {
+  if [ -x "$AGPROF_BIN" ]; then printf '%s\n' "$AGPROF_BIN"; return 0; fi
+  local c; c="$(command -v antigravity 2>/dev/null || true)"
+  if [ -n "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  die "找不到 Antigravity 可执行文件（在 ${CONFIG_FILE} 里设 AGPROF_BIN）"
+}
+
+proxy_reachable() {
+  local hp="${AGPROF_PROXY#http://}"; hp="${hp#https://}"; hp="${hp%%/*}"
+  local host="${hp%:*}" port="${hp##*:}"
+  if [ "$host" = "$port" ]; then return 1; fi
+  ( exec 3<>"/dev/tcp/${host}/${port}" ) 2>/dev/null
+}
+
+# ---------------------------------------------------------------- registry
+main_home() {
+  local h
+  h="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+  if [ -z "$h" ]; then h="${HOME:-/root}"; fi
+  printf '%s\n' "$h"
+}
+
+profile_email() {
+  local f="${1}/.config/antigravity/plugin-secrets.json"
+  if [ ! -r "$f" ]; then printf '%s\n' "-"; return 0; fi
+  local id
+  id="$(tr -d '\n' < "$f" | grep -o '"[^"]*_IDENTITY"[[:space:]]*:[[:space:]]*"[^"]*"' | tail -1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//')"
+  if [ -n "$id" ]; then printf '%s\n' "$id"; else printf '%s\n' "-"; fi
+}
+
+registry_init() {
+  if [ ! -d "$ROOT" ]; then die "根目录不存在：$ROOT"; fi
+  if [ ! -f "$REG" ]; then
+    local mh; mh="$(main_home)"
+    printf 'name\thome\tlabel\tcreated\tkind\n' > "$REG"
+    printf 'main\t%s\t主账号(passwd HOME)\t%s\tfixed\n' "$mh" "$(date +%F)" >> "$REG"
+  fi
+}
+
+registry_rows() {
+  if [ ! -f "$REG" ]; then return 0; fi
+  awk -F'\t' 'NR>1 && $1!="" && $1!~/^#/ && $2!="" {print}' "$REG"
+}
+
+profile_home() {
+  registry_rows | awk -F'\t' -v n="$1" '$1==n {print $2; exit}'
+}
+
+profile_kind() {
+  registry_rows | awk -F'\t' -v n="$1" '$1==n {print $5; exit}'
+}
+
+validate_name() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) die "profile 名只允许 [A-Za-z0-9._-]：'$1'" ;;
+    .|..) die "profile 名不合法：'$1'" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- instance
+# 判据 1：argv 里有 --user-data-dir=<home>/.config/Antigravity（agprof 起的实例必有）。
+# 判据 2 兜底：/proc/<pid>/environ 的 HOME（Chromium 会覆写 env 内存块，只在启动早期可读）。
+instance_pid() {
+  local home="$1" p cl a0 env_home
+  for p in $(pgrep -f -- "--user-data-dir=${home}/.config/Antigravity" 2>/dev/null); do
+    if [ ! -r "/proc/${p}/cmdline" ]; then continue; fi
+    cl="$(tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null)" || continue
+    case "$cl" in *--type=*) continue ;; esac
+    a0="${cl%% *}"
+    case "${a0##*/}" in antigravity) printf '%s\n' "$p"; return 0 ;; esac
+  done
+  for p in $(pgrep -f antigravity 2>/dev/null); do
+    if [ ! -r "/proc/${p}/cmdline" ]; then continue; fi
+    cl="$(tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null)" || continue
+    case "$cl" in *--type=*) continue ;; *--import=*) continue ;; *language_server*) continue ;; esac
+    a0="${cl%% *}"
+    case "${a0##*/}" in antigravity) ;; *) continue ;; esac
+    env_home="$(tr '\0' '\n' < "/proc/${p}/environ" 2>/dev/null | sed -n 's/^HOME=//p' | head -1)"
+    if [ "$env_home" != "$home" ]; then continue; fi
+    printf '%s\n' "$p"; return 0
+  done
+  printf ''
+}
+
+capture_environ_home() {
+  tr '\0' '\n' < "/proc/${1}/environ" 2>/dev/null | sed -n 's/^HOME=//p' | head -1
+}
+
+instance_cdp_port() {
+  local f="$1/.config/Antigravity/DevToolsActivePort"
+  if [ ! -r "$f" ]; then return 0; fi
+  head -1 "$f" | tr -d '[:space:]'
+}
+
+cdp_listening() {
+  local port; port="$(instance_cdp_port "$1")"
+  if [ -z "$port" ]; then return 1; fi
+  ss -tlnH 2>/dev/null | awk -v p="127.0.0.1:${port}" '$4==p {found=1} END{exit !found}'
+}
+
+run_state_file() { printf '%s/run/%s.json\n' "$ROOT" "$1"; }
+
+write_run_state() {
+  local name="$1" pid="$2" home="$3" cdp="${4:-null}" envhome="${5:-}"
+  mkdir -p "${ROOT}/run"
+  printf '{"name":"%s","pid":%s,"home":"%s","startedAt":"%s","display":"%s","cdpPort":%s,"envHomeAtSpawn":"%s"}\n' \
+    "$name" "$pid" "$home" "$(date -Iseconds)" "${AGPROF_DISPLAY:-inherit}" "$cdp" "$envhome" \
+    > "$(run_state_file "$name")"
+  printf '%s\n' "$name" > "${ROOT}/run/active"
+}
+
+clear_run_state() {
+  if [ -f "$(run_state_file "$1")" ]; then /usr/bin/rm -f "$(run_state_file "$1")"; fi
+  if [ -f "${ROOT}/run/active" ] && [ "$(cat "${ROOT}/run/active")" = "$1" ]; then
+    /usr/bin/rm -f "${ROOT}/run/active"
+  fi
+  return 0
+}
+
+# 别的 agprof 账号实例是否在运行（只认 run/<name>.json 里 pid 仍活的）
+tracked_other() {
+  local n st pid
+  for st in "${ROOT}"/run/*.json; do
+    if [ ! -e "$st" ]; then continue; fi
+    n="$(basename "$st" .json)"
+    if [ "$n" = "$1" ]; then continue; fi
+    pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$st" 2>/dev/null | head -1)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then printf '%s\n' "$n"; return 0; fi
+  done
+  printf ''
+}
+
+# ---------------------------------------------------------------- list
+cmd_list() {
+  local porcelain=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --porcelain|-p) porcelain=1; shift ;;
+      -h|--help) printf '用法：agprof list [--porcelain]\n'; return 0 ;;
+      *) die "list: 未知参数 '$1'" ;;
+    esac
+  done
+  registry_init
+  local name home label created kind email r
+  local -a rows=()
+  while IFS=$'\t' read -r name home label created kind; do
+    if [ -z "${name:-}" ]; then continue; fi
+    email="$(profile_email "$home")"
+    rows+=("${name}"$'\t'"${home}"$'\t'"${label}"$'\t'"${kind}"$'\t'"${email}")
+  done < <(registry_rows)
+  if [ "$porcelain" = 1 ] || [ ! -t 1 ]; then
+    for r in "${rows[@]}"; do printf '%s\n' "$r"; done
+    return 0
+  fi
+  local w1=0 w2=0 rr n h l k e
+  for rr in "${rows[@]}"; do
+    IFS=$'\t' read -r n h l k e <<< "$rr"
+    if [ ${#n} -gt $w1 ]; then w1=${#n}; fi
+    if [ ${#l} -gt $w2 ]; then w2=${#l}; fi
+  done
+  printf "%-$((w1+2))s%-26s%-$((w2+2))s%s\n" "NAME" "EMAIL" "LABEL" "HOME"
+  for rr in "${rows[@]}"; do
+    IFS=$'\t' read -r n h l k e <<< "$rr"
+    printf "%-$((w1+2))s%-26s%-$((w2+2))s%s\n" "$n" "$e" "$l" "$h"
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- add
+cmd_add() {
+  local name="" label=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --label) label="${2:-}"; shift 2 ;;
+      -h|--help) printf '用法：agprof add <name> [--label <label>]\n'; return 0 ;;
+      -*) die "add: 未知参数 '$1'" ;;
+      *) if [ -n "$name" ]; then die "add: 多余的参数 '$1'"; fi; name="$1"; shift ;;
+    esac
+  done
+  if [ -z "$name" ]; then die "add: 缺少 profile 名"; fi
+  validate_name "$name"
+  registry_init
+  if [ -n "$(profile_home "$name")" ]; then die "profile 已存在：$name"; fi
+  if [ "$name" = "main" ]; then die "main 是内置账号，不能新建"; fi
+  local home="${ROOT}/profiles/${name}"
+  mkdir -p "${home}/.gemini/antigravity" "${home}/.config" "${home}/.cache" "${home}/.local/share" "${home}/.local/state" "${ROOT}/run" "${ROOT}/logs"
+  chmod 700 "$home"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$home" "${label:-$name}" "$(date +%F)" "profile" >> "$REG"
+  note "已创建 profile：${name}  (HOME=${home})"
+  return 0
+}
+
+# ---------------------------------------------------------------- launch
+cmd_launch() {
+  local name="" wait_cdp=1 switch_from=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --no-wait) wait_cdp=0; shift ;;
+      --switch) switch_from=1; shift ;;
+      -h|--help) printf '用法：agprof launch <name> [--no-wait] [--switch]\n'; return 0 ;;
+      -*) die "launch: 未知参数 '$1'" ;;
+      *) if [ -n "$name" ]; then die "launch: 多余的参数 '$1'"; fi; name="$1"; shift ;;
+    esac
+  done
+  if [ -z "$name" ]; then die "launch: 缺少 profile 名"; fi
+  registry_init
+  local home; home="$(profile_home "$name")"
+  if [ -z "$home" ]; then die "profile 不存在：$name"; fi
+  if [ ! -d "$home" ]; then die "profile 目录不存在：$home"; fi
+
+  local running; running="$(instance_pid "$home")"
+  if [ -n "$running" ]; then die "profile ${name} 已有实例在运行（pid=${running}），先 agprof stop ${name}"; fi
+  if cdp_listening "$home"; then die "profile ${name} 的实例仍在监听端口 $(instance_cdp_port "$home")，先 agprof stop ${name}"; fi
+
+  local other; other="$(tracked_other "$name")"
+  if [ -n "$other" ]; then
+    if [ "$switch_from" = 1 ]; then
+      note "先停止正在运行的账号：${other}"
+      cmd_stop "$other" || die "停止 ${other} 失败"
+    else
+      die "另一个账号的实例正在运行（${other}）；切号用 --switch，或先 agprof stop ${other}"
+    fi
+  fi
+
+  # 图形会话变量：优先取 AGPROF_SESSION_ENV（切号时由 agprofd 传入），否则取调用者环境
+  local SESSION_DISPLAY="${DISPLAY:-}" SESSION_WL="${WAYLAND_DISPLAY:-}" SESSION_RT="${XDG_RUNTIME_DIR:-}" SESSION_DBUS="${DBUS_SESSION_BUS_ADDRESS:-}" SESSION_XAUTH="${XAUTHORITY:-}"
+  if [ -n "${AGPROF_SESSION_ENV:-}" ] && [ -r "${AGPROF_SESSION_ENV}" ]; then
+    SESSION_DISPLAY="$(sed -n 's/^DISPLAY=//p' "${AGPROF_SESSION_ENV}" | head -1)"
+    SESSION_WL="$(sed -n 's/^WAYLAND_DISPLAY=//p' "${AGPROF_SESSION_ENV}" | head -1)"
+    SESSION_RT="$(sed -n 's/^XDG_RUNTIME_DIR=//p' "${AGPROF_SESSION_ENV}" | head -1)"
+    SESSION_DBUS="$(sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' "${AGPROF_SESSION_ENV}" | head -1)"
+    SESSION_XAUTH="$(sed -n 's/^XAUTHORITY=//p' "${AGPROF_SESSION_ENV}" | head -1)"
+    local PD; PD="$(sed -n 's/^AGPROF_DISPLAY=//p' "${AGPROF_SESSION_ENV}" | head -1)"
+    if [ -n "$PD" ]; then AGPROF_DISPLAY="$PD"; fi
+  fi
+
+  local bin; bin="$(resolve_bin)"
+  mkdir -p "$home/.gemini/antigravity" "$home/.config" "$home/.cache" "$home/.local/share" "$home/.local/state" "${ROOT}/run" "${ROOT}/logs"
+  /usr/bin/rm -f "$home/.config/Antigravity/DevToolsActivePort" 2>/dev/null || true
+  local log="${ROOT}/logs/${name}.log"
+  : > "$log"
+
+  local -a envp=(
+    "PATH=${PATH:-/usr/bin:/bin}"
+    "XDG_CONFIG_HOME=$home/.config"
+    "XDG_CACHE_HOME=$home/.cache"
+    "XDG_DATA_HOME=$home/.local/share"
+    "XDG_STATE_HOME=$home/.local/state"
+    "LANG=${LANG:-C.UTF-8}"
+  )
+  local -a args=( --user-data-dir="$home/.config/Antigravity" --remote-debugging-port=0 )
+  if [ -n "$AGPROF_DISPLAY" ]; then
+    envp+=( "DISPLAY=$AGPROF_DISPLAY" )
+    args+=( --ozone-platform=x11 )
+  else
+    if [ -n "$SESSION_DISPLAY" ]; then envp+=( "DISPLAY=$SESSION_DISPLAY" ); fi
+    if [ -n "$SESSION_WL" ]; then envp+=( "WAYLAND_DISPLAY=$SESSION_WL" ); fi
+  fi
+  if [ -n "$SESSION_RT" ]; then envp+=( "XDG_RUNTIME_DIR=$SESSION_RT" ); fi
+  if [ -n "$SESSION_DBUS" ]; then envp+=( "DBUS_SESSION_BUS_ADDRESS=$SESSION_DBUS" ); fi
+  # Xwayland 下缺 XAUTHORITY 会直接 "Missing X server"，env -i 的白名单必须带上它。
+  if [ -n "$SESSION_XAUTH" ]; then envp+=( "XAUTHORITY=$SESSION_XAUTH" ); fi
+  if [ -n "$AGPROF_PROXY" ] && proxy_reachable; then
+    envp+=( "http_proxy=$AGPROF_PROXY" "https_proxy=$AGPROF_PROXY" "no_proxy=localhost,127.0.0.1,::1" )
+    args+=( --proxy-server="$AGPROF_PROXY" )
+  fi
+  # HOME 必须排在 envp 最后：Chromium 把窗口标题重写进 argv/env 内存块，越界部分从 env 块开头覆写。
+  # 实测 HOME 在首位时 250ms 内被抹掉，放末位则 /proc/<pid>/environ 里可稳定读到（验收 A3 依赖它）。
+  envp+=( "HOME=$home" )
+
+  local envfile="${ROOT}/run/${name}.env"
+  : > "$envfile"
+  if [ -n "$AGPROF_DISPLAY" ]; then
+    printf 'AGPROF_DISPLAY=%s\n' "$AGPROF_DISPLAY" >> "$envfile"
+  else
+    if [ -n "$SESSION_DISPLAY" ]; then printf 'DISPLAY=%s\n' "$SESSION_DISPLAY" >> "$envfile"; fi
+    if [ -n "$SESSION_WL" ]; then printf 'WAYLAND_DISPLAY=%s\n' "$SESSION_WL" >> "$envfile"; fi
+  fi
+  if [ -n "$SESSION_RT" ]; then printf 'XDG_RUNTIME_DIR=%s\n' "$SESSION_RT" >> "$envfile"; fi
+  if [ -n "$SESSION_DBUS" ]; then printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "$SESSION_DBUS" >> "$envfile"; fi
+  if [ -n "$SESSION_XAUTH" ]; then printf 'XAUTHORITY=%s\n' "$SESSION_XAUTH" >> "$envfile"; fi
+
+  note "启动 profile=${name}  HOME=${home}"
+  setsid --fork env -i "${envp[@]}" "$bin" "${args[@]}" > "$log" 2>&1 < /dev/null || die "启动失败，见 $log"
+
+  local i pid="" cdp="" env_home=""
+  for i in $(seq 1 400); do
+    pid="$(instance_pid "$home")"
+    if [ -n "$pid" ]; then
+      env_home="$(capture_environ_home "$pid")"
+      if [ -n "$env_home" ]; then break; fi
+    fi
+    sleep 0.05
+  done
+  if [ -z "$pid" ]; then tail -20 "$log" >&2; die "实例没有起来（$log）"; fi
+
+  if [ "$wait_cdp" = 1 ]; then
+    for i in $(seq 1 $((AGPROF_LAUNCH_TIMEOUT * 4))); do
+      cdp="$(instance_cdp_port "$home")"
+      if [ -n "$cdp" ]; then break; fi
+      if [ -z "$(instance_pid "$home")" ]; then tail -20 "$log" >&2; die "实例启动后退出（$log）"; fi
+      sleep 0.25
+    done
+    if [ -z "$cdp" ]; then die "等待 CDP 端口超时（$log）"; fi
+  fi
+
+  write_run_state "$name" "$pid" "$home" "${cdp:-null}" "${env_home:-}"
+  printf 'profile=%s pid=%s cdp=%s home=%s envHomeAtSpawn=%s\n' "$name" "$pid" "${cdp:--}" "$home" "${env_home:--}"
+  return 0
+}
+
+# ---------------------------------------------------------------- stop
+cmd_stop() {
+  local name="" force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      -h|--help) printf '用法：agprof stop <name> [--force]\n'; return 0 ;;
+      -*) die "stop: 未知参数 '$1'" ;;
+      *) if [ -n "$name" ]; then die "stop: 多余的参数 '$1'"; fi; name="$1"; shift ;;
+    esac
+  done
+  if [ -z "$name" ]; then die "stop: 缺少 profile 名"; fi
+  local home; home="$(profile_home "$name")"
+  if [ -z "$home" ]; then die "profile 不存在：$name"; fi
+  if [ "$(profile_kind "$name")" = "fixed" ] && [ "$force" != 1 ]; then
+    die "拒绝停止固定账号 ${name}（不是 agprof 启动的）；确实要停就加 --force"
+  fi
+  local pid; pid="$(instance_pid "$home")"
+  if [ -z "$pid" ]; then clear_run_state "$name"; note "profile ${name} 未在运行"; return 0; fi
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 80); do
+    if [ -z "$(instance_pid "$home")" ]; then break; fi
+    sleep 0.25
+  done
+  if [ -n "$(instance_pid "$home")" ]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.5
+  fi
+  /usr/bin/rm -f "$home/.config/Antigravity/DevToolsActivePort" 2>/dev/null || true
+  clear_run_state "$name"
+  printf 'stopped profile=%s pid=%s\n' "$name" "$pid"
+  return 0
+}
+
+# ---------------------------------------------------------------- status
+cmd_status() {
+  registry_init
+  local name home label created kind pid cdp active=""
+  if [ -f "${ROOT}/run/active" ]; then active="$(cat "${ROOT}/run/active")"; fi
+  while IFS=$'\t' read -r name home label created kind; do
+    if [ -z "${name:-}" ]; then continue; fi
+    pid="$(instance_pid "$home")"
+    cdp="$(instance_cdp_port "$home")"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$name" "${pid:--}" "${cdp:--}" "$([ "$name" = "$active" ] && printf 'active' || printf '-')" "$home"
+  done < <(registry_rows)
+  return 0
+}
+
+# ---------------------------------------------------------------- share
+# 会话共享：把主 HOME 的四类会话资产以软链挂进 profile（811M 不复制第二份）。契约：README.md §3.2
+share_items() { printf '%s\n' conversations brain annotations conversation_summaries.db; }
+
+share_source() { printf '%s/.gemini/antigravity\n' "$(main_home)"; }
+
+move_aside() {
+  local p="$1" tag="$2" ts dst base
+  if [ ! -e "$p" ]; then return 0; fi
+  ts="$(date +%Y%m%d-%H%M%S)"
+  dst="${ROOT}/backups/${ts}-${tag}"
+  base="$(basename "$p")"
+  mkdir -p "$dst"
+  mv "$p" "$dst/" && note "已移入备份区：${dst}/${base}"
+}
+
+share_link_one() {
+  local home="$1" item="$2" src dst
+  src="$(share_source)/${item}"
+  dst="${home}/.gemini/antigravity/${item}"
+  if [ ! -e "$src" ]; then note "跳过 ${item}：${src} 不存在"; return 0; fi
+  if [ -L "$dst" ]; then
+    if [ "$(readlink "$dst")" = "$src" ]; then return 0; fi
+    /usr/bin/rm -f "$dst"
+  elif [ -e "$dst" ]; then
+    move_aside "$dst" "share-$(basename "$home")"
+  fi
+  ln -s "$src" "$dst"
+  note "  链接 ${item} -> ${src}"
+}
+
+cmd_share() {
+  local name="" remove=0 status=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --remove|-r) remove=1; shift ;;
+      --status|-s) status=1; shift ;;
+      -h|--help) printf '用法：agprof share <name> [--remove|--status]\n'; return 0 ;;
+      -*) die "share: 未知参数 '$1'" ;;
+      *) if [ -n "$name" ]; then die "share: 多余的参数 '$1'"; fi; name="$1"; shift ;;
+    esac
+  done
+  if [ "$status" = 1 ]; then
+    local n h label created kind it tgt line
+    while IFS=$'\t' read -r n h label created kind; do
+      if [ -z "${n:-}" ]; then continue; fi
+      line=""
+      for it in $(share_items); do
+        tgt="${h}/.gemini/antigravity/${it}"
+        if [ -L "$tgt" ]; then line="${line}${it}=link "; else line="${line}${it}=plain "; fi
+      done
+      printf '%s\t%s\n' "$n" "$line"
+    done < <(registry_rows)
+    return 0
+  fi
+  if [ -z "$name" ]; then die "share: 缺少 profile 名"; fi
+  local home; home="$(profile_home "$name")"
+  if [ -z "$home" ]; then die "profile 不存在：$name"; fi
+  if [ "$(profile_kind "$name")" = "fixed" ]; then note "main 本身就是共享源，无需 share"; return 0; fi
+  mkdir -p "${home}/.gemini/antigravity"
+  local it dst
+  if [ "$remove" = 1 ]; then
+    for it in $(share_items); do
+      dst="${home}/.gemini/antigravity/${it}"
+      if [ -L "$dst" ]; then /usr/bin/rm -f "$dst"; note "  已断开 ${it}"; fi
+      mkdir -p "$dst"
+    done
+    printf 'unshared profile=%s\n' "$name"
+    return 0
+  fi
+  note "共享会话资产：profile=${name}  源=$(share_source)"
+  for it in $(share_items); do share_link_one "$home" "$it"; done
+  local n1 n2
+  n1="$(ls -1 "$(share_source)/conversations" 2>/dev/null | wc -l)"
+  n2="$(ls -1 "${home}/.gemini/antigravity/conversations" 2>/dev/null | wc -l)"
+  printf 'shared profile=%s conversations=%s/%s\n' "$name" "$n2" "$n1"
+  return 0
+}
+
+# ---------------------------------------------------------------- whoami
+# 身份核对（只读）：同一 HOME 下可能有两个来源互相矛盾，命令把两者并排打印。契约：README.md §7
+profile_identity() {
+  local home="$1" f st id mtime expiry last
+  f="${home}/.config/antigravity/plugin-secrets.json"
+  st="${home}/.config/Antigravity/app_storage.json"
+  id="-"; mtime="-"; expiry="-"; last="-"
+  if [ -r "$f" ]; then
+    id="$(tr -d '\n' < "$f" | grep -o '"[^"]*_IDENTITY"[[:space:]]*:[[:space:]]*"[^"]*"' | tail -1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//')"
+    [ -n "$id" ] || id="-"
+    mtime="$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+    [ -n "$mtime" ] || mtime="-"
+    expiry="$(tr -d '\n' < "$f" | grep -o '"expiry"[[:space:]]*:[[:space:]]*"[^"]*"' | tail -1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//' -e 's/\.[0-9]*//')"
+    [ -n "$expiry" ] || expiry="-"
+  fi
+  if [ -r "$st" ]; then
+    last="$(tr -d '\n' < "$st" | grep -o '"agy\.onboarding\.lastLoginUsername"[[:space:]]*:[[:space:]]*"[^"]*"' | tail -1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//')"
+    [ -n "$last" ] || last="-"
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$id" "$mtime" "$expiry" "$last"
+}
+
+cmd_whoami() {
+  registry_init
+  local name home label created kind line s m e l agree
+  printf 'NAME\tSECRETS_IDENTITY\tSECRETS_MTIME\tTOKEN_EXPIRY\tAPP_LAST_LOGIN\tAGREE\n'
+  while IFS=$'\t' read -r name home label created kind; do
+    [ -n "${name:-}" ] || continue
+    line="$(profile_identity "$home")"
+    s="$(printf '%s' "$line" | cut -f1)"
+    m="$(printf '%s' "$line" | cut -f2)"
+    e="$(printf '%s' "$line" | cut -f3)"
+    l="$(printf '%s' "$line" | cut -f4)"
+    if [ "$s" = "-" ] || [ "$l" = "-" ]; then agree="n/a"
+    elif [ "$s" = "$l" ]; then agree="yes"
+    else agree="NO"; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$s" "$m" "$e" "$l" "$agree"
+  done < <(registry_rows)
+  note "SECRETS_IDENTITY 来自 <home>/.config/antigravity/plugin-secrets.json 的 *_IDENTITY（写该文件时的账号）"
+  note "APP_LAST_LOGIN 来自 <home>/.config/Antigravity/app_storage.json 的 agy.onboarding.lastLoginUsername"
+  note "AGREE=NO 表示两个来源不一致：以应用 设置→账户 页显示的邮箱为准"
+  return 0
+}
+cmd_help() {
+  cat <<'HELP'
+agprof — Antigravity 多账号切换
+
+用法：
+  agprof list [--porcelain]                列出账号（只读，不启动进程）
+  agprof add <name> [--label <l>]          新建一个账号 profile
+  agprof launch <name> [--no-wait] [--switch]  在独立 HOME 下启动该账号的实例
+  agprof stop <name> [--force]             停止该账号的实例
+  agprof status                            各账号运行状态
+  agprof whoami                            身份核对（凭据文件 vs 应用 lastLogin，只读）
+  agprof share <name> [--remove|--status]  把主 HOME 的会话资产软链进该 profile
+  agprof --version | --help
+
+账号模型：一个 profile = 一个独立 $HOME，登录凭据与数据根都跟着 HOME 走。
+main 是内置条目，指向当前用户的 passwd HOME，不会被 agprof 改写。
+HELP
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    list|ls)          cmd_list "$@" ;;
+    add)              cmd_add "$@" ;;
+    launch)           cmd_launch "$@" ;;
+    stop)             cmd_stop "$@" ;;
+    status|st)        cmd_status "$@" ;;
+    share)            cmd_share "$@" ;;
+    whoami|id)        cmd_whoami "$@" ;;
+    --version|-V)     printf 'agprof %s\n' "$AGPROF_VERSION" ;;
+    --help|-h|help)   cmd_help ;;
+    *)                die "未知命令：${cmd}（agprof --help 看用法）" ;;
+  esac
+}
+
+main "$@"
