@@ -10,7 +10,7 @@ In-app account switcher for **Antigravity (Gemini desktop client)** on Linux —
 
 ## §1 工作原理
 
-Antigravity 在 Linux 上将真实登录态存放在 GNOME Keyring（`service=gemini`、`username=antigravity`），并在应用启动时读取其中的 `refresh_token`。
+Antigravity 在 Linux 上将主账号登录态存放在 GNOME Keyring。legacy 条目是 `service=gemini`、`username=antigravity`；Antigravity 2.41.2+ 新增了优先于 legacy 的 unified 条目 `username=antigravity-unified`。agprof 启动及切号前会把 unified 条目原文备份到 `unified-backups/` 并清除，让应用回退读取 legacy 条目，再用 `tokens/<email>.json` 快照进行 RT 直换。`plugin-secrets.json` 是插件 OAuth 存储，不是主账号登录态。
 
 本项目由 4 个轻量组件组成：
 
@@ -25,8 +25,9 @@ Antigravity 在 Linux 上将真实登录态存放在 GNOME Keyring（`service=ge
 
 切号流程（顺序固定）：
 1. 通过 `pgrep -f` 定位运行中的 Antigravity 主进程，发送 `SIGTERM` 优雅退出（超时返回 `quit_timeout`，**不发送 `SIGKILL`**）；
-2. 通过 `secret-tool store` 将本地 `tokens/<email>.json` 快照写回 GNOME Keyring；
-3. 使用 `systemd-run --user`（或 `setsid` 回退）独立拉起 Antigravity，避免与守护服务同 cgroup 连坐重启。
+2. 若存在 unified Keyring 条目，先把原文备份到 `unified-backups/unified-<timestamp>.json`（`0600`）并清除，让应用回退到 legacy 条目；
+3. 通过 `secret-tool store` 将本地 `tokens/<email>.json` 快照写回 legacy GNOME Keyring（`username=antigravity`）；
+4. 使用 `systemd-run --user`（或 `setsid` 回退）独立拉起 Antigravity，避免与守护服务同 cgroup 连坐重启。
 
 ---
 
@@ -75,7 +76,7 @@ systemctl --user start agprof-inject.service
 | `GET` | `/health` | 否 | 返回 `{ok, pid, port, version}` |
 | `GET` | `/accounts` | 是 | 返回 `{ok, current, accounts: [{email, savedAt, expiry, size, current}]}` |
 | `POST` | `/save` | 是 | 读取当前 GNOME Keyring 条目并保存为 `tokens/<email>.json`（`0600`） |
-| `POST` | `/switch` | 是 | body `{"email":"<目标邮箱>"}`；执行退出 → 写 keyring → 重启 |
+| `POST` | `/switch` | 是 | body `{"email":"<目标邮箱>"}`；执行退出 → 备份并清除 unified 条目 → 写 legacy keyring → 重启 |
 | `GET` | `/profiles` | 是 | Legacy 保留：读取 `profiles.tsv` 隔离配置 |
 | `POST` | `/stop` | 是 | Legacy 保留：停止旧版 active profile 实例 |
 
@@ -84,7 +85,7 @@ systemctl --user start agprof-inject.service
 - `400 no_token`：目标邮箱没有对应的令牌快照或缺少 `refresh_token`
 - `409 already_current`：目标邮箱已是当前登录账号
 - `409 switch_in_progress`：已有切换任务在执行中
-- `500 quit_timeout` / `store_failed` / `launch_failed`：退出超时 / 写入凭据失败 / 启动失败
+- `500 quit_timeout` / `unified_clear_failed` / `store_failed` / `launch_failed`：退出超时 / 备份或清除 unified 条目失败 / 写入凭据失败 / 启动失败
 
 ---
 
@@ -99,9 +100,9 @@ systemctl --user start agprof-inject.service
 ## §6 安全说明
 
 - **仅限本机回环**：`agprofd.mjs` 只监听 `127.0.0.1`，所有状态读写接口均受随机 24 字节 hex token 保护。
-- **最小权限落盘**：`daemon/`、`run/`、`tokens/` 目录权限为 `0700`，`daemon/token` 与 `tokens/*.json` 文件权限为 `0600`。
+- **最小权限落盘**：`daemon/`、`run/`、`tokens/`、`unified-backups/` 目录权限为 `0700`，`daemon/token`、`tokens/*.json` 与 `unified-backups/*.json` 文件权限为 `0600`。
 - **不打印凭据**：`access_token` / `refresh_token` 仅通过 stdin 传递给 `secret-tool`，不会出现在命令行参数、日志或接口返回值中。
-- **请勿提交运行态文件**：`.gitignore` 已默认排除 `tokens/`、`daemon/`、`config.env`、`profiles/`、`run/`、`logs/`、`backups/` 等目录与文件。
+- **请勿提交运行态文件**：`.gitignore` 已默认排除 `tokens/`、`daemon/`、`config.env`、`profiles/`、`run/`、`logs/`、`backups/`、`unified-backups/` 等目录与文件。
 - **优雅退出**：切号时仅向目标进程发送 `SIGTERM`，超时放弃且不写入 keyring，避免损坏登录态或引发强杀。
 
 ---
@@ -122,6 +123,7 @@ systemctl --user start agprof-inject.service
 ## §8 已知限制
 
 - 仅在 Linux + GNOME Keyring + Antigravity Electron/Chromium 环境下验证；客户端升级后如果账户页 DOM 结构变化，UI 锚点可能需同步调整（未命中时降级至隐藏 fallback 节点，不影响客户端使用）。
+- 2.41.2+ 的 unified 条目仅做备份并清除以回退 legacy keyring；切号使用 legacy 格式的 `tokens/<email>.json` 快照，unified 登录自身不会自动转成可切换快照。
 - 若 Antigravity 未带 `--remote-debugging-port=0` 启动，`inject.js` 无法建立 CDP 连接。
 - `agprof` CLI 保留了旧版按 `$HOME` 隔离的多 profile 实现，与当前的 RT 令牌直换模型独立共存。
 

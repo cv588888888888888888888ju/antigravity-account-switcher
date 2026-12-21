@@ -45,18 +45,13 @@ function registry() {
 }
 
 function emailOf(home) {
-  // 以应用账户页实际登录的账号为准；_IDENTITY 可能是旧令牌残留，不等于服务端登录态。
+  // 以应用账户页实际登录的账号为准。
   try {
     const s = JSON.parse(fs.readFileSync(path.join(home, '.config', 'Antigravity', 'app_storage.json'), 'utf8'));
     const v = s && s['agy.onboarding.lastLoginUsername'];
     if (v) return String(v);
-  } catch { /* 没有该文件就用令牌里的身份兜底 */ }
-  const f = path.join(home, '.config', 'antigravity', 'plugin-secrets.json');
-  try {
-    const raw = fs.readFileSync(f, 'utf8');
-    const m = [...raw.matchAll(/"([^"]*_IDENTITY)"\s*:\s*"([^"]*)"/g)];
-    return m.length ? m[m.length - 1][2] : null;
-  } catch { return null; }
+  } catch { /* 没有该文件就返回 null */ }
+  return null;
 }
 
 function runState(name) {
@@ -178,12 +173,16 @@ async function runningNames() {
 }
 
 // ── 令牌快照（RT 直换）─────────────────────────────────────────────────────────
-// 契约：README.md §4。真实登录态在 GNOME keyring
-// （service=gemini username=antigravity），tokens/<email>.json 是它的快照。
+// 契约：README.md §4。主账号登录态在 GNOME keyring（service=gemini
+// username=antigravity）；2.41.2+ 的 unified 条目 username=antigravity-unified
+// 优先于 legacy，agprof 在启动和切换前备份并清除它；tokens/<email>.json 是快照。
 const TOKENS_DIR = path.join(ROOT, 'tokens');
 const KEYRING_SERVICE = 'gemini';
 const KEYRING_USER = 'antigravity';
+const KEYRING_UNIFIED_USER = 'antigravity-unified';
+const KEYRING_UNIFIED_LABEL = "Password for 'antigravity-unified' on 'gemini'";
 const KEYRING_LABEL = "Password for 'antigravity' on 'gemini'";
+const UNIFIED_BACKUPS_DIR = path.join(ROOT, 'unified-backups');
 const NO_PROXY_LIST = 'localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16';
 
 // config.env 由 install.sh 生成；fixture root 没有这个文件时走默认值。
@@ -237,6 +236,30 @@ async function keyringRaw() {
   const r = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', KEYRING_USER], { timeout: 15000 });
   if (!r.ok || !r.stdout.trim()) return null;
   return r.stdout;
+}
+
+// 2.41.2+ 的 unified 登录条目优先于 legacy：先备份原文再清除，让应用回退到 legacy。
+async function archiveAndClearUnified() {
+  const r = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', KEYRING_UNIFIED_USER], { timeout: 15000 });
+  if (!r.ok || !r.stdout.trim()) return { ok: true, had: false };
+  const raw = r.stdout;
+  try {
+    fs.mkdirSync(UNIFIED_BACKUPS_DIR, { recursive: true, mode: 0o700 });
+    const stamp = Date.now();
+    let file = path.join(UNIFIED_BACKUPS_DIR, `unified-${stamp}.json`);
+    let counter = 0;
+    while (fs.existsSync(file)) {
+      counter += 1;
+      file = path.join(UNIFIED_BACKUPS_DIR, `unified-${stamp}-${counter}.json`);
+    }
+    fs.writeFileSync(file, raw, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+  } catch (e) {
+    return { ok: false, detail: String((e && e.message) || e) };
+  }
+  const c = await run('secret-tool', ['clear', 'service', KEYRING_SERVICE, 'username', KEYRING_UNIFIED_USER], { timeout: 15000 });
+  if (!c.ok) return { ok: false, detail: (c.stderr || '').trim().slice(0, 200) || 'clear_failed' };
+  return { ok: true, had: true };
 }
 
 function parseSnapshot(raw) {
@@ -361,7 +384,7 @@ async function launchApp() {
 
 let switching = null;
 
-// POST /switch：退出应用 → 把目标快照写进 keyring → 用那个令牌重启。顺序固定，且绝不 SIGKILL。
+// POST /switch：退出应用 → 备份并清除 unified keyring 条目 → 把目标快照写进 legacy keyring → 用那个令牌重启。顺序固定，且绝不 SIGKILL。
 async function switchByEmail(email) {
   const snap = readSnapshot(email);
   if (!snap) return { status: 400, body: { ok: false, error: 'no_token' } };
@@ -375,6 +398,8 @@ async function switchByEmail(email) {
       for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch { /* 已经退出 */ } }
       if (!(await waitNoApp(20000))) return { status: 500, body: { ok: false, error: 'quit_timeout' } };
     }
+    const cleared = await archiveAndClearUnified();
+    if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
     const stored = await storeKeyring(snap.buf);
     if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
     const launched = await launchApp();
@@ -477,6 +502,13 @@ const server = http.createServer(async (req, res) => {
   }
   return json(res, 404, { ok: false, error: 'not_found', path: url.pathname });
 });
+
+try {
+  const archived = await archiveAndClearUnified();
+  if (!archived.ok) console.error(`[agprofd] unified keyring archive/clear failed: ${archived.detail || ''}`);
+} catch (e) {
+  console.error(`[agprofd] unified keyring archive/clear error: ${(e && e.message) || e}`);
+}
 
 server.listen(PORT, '127.0.0.1', () => {
   const port = server.address().port;

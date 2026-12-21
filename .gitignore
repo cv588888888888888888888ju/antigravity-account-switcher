@@ -4,6 +4,7 @@ profiles/
 run/
 logs/
 backups/
+unified-backups/
 profiles.tsv
 config.env
 install.stamp
