@@ -231,11 +231,35 @@ function run(cmd, argv, { input = null, timeout = 20000 } = {}) {
   });
 }
 
-// 只读：keyring 当前条目原文（含 access/refresh 令牌，绝不打印、绝不写日志）。
-async function keyringRaw() {
-  const r = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', KEYRING_USER], { timeout: 15000 });
+// 只读：keyring 指定条目的原文（含 access/refresh 令牌，绝不打印、绝不写日志）。
+async function keyringRawOf(user) {
+  const r = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', user], { timeout: 15000 });
   if (!r.ok || !r.stdout.trim()) return null;
   return r.stdout;
+}
+
+async function keyringRaw() {
+  return keyringRawOf(KEYRING_USER);
+}
+
+// 应用有 unified 条目就优先用 unified，否则回退 legacy；/save 保存当前活动条目原文。
+async function currentCredential() {
+  const unifiedRaw = await keyringRawOf(KEYRING_UNIFIED_USER);
+  if (unifiedRaw) {
+    const snapshot = parseSnapshot(unifiedRaw);
+    if (snapshot) return { raw: unifiedRaw, snapshot, unified: true };
+  }
+  const legacyRaw = await keyringRawOf(KEYRING_USER);
+  if (legacyRaw) {
+    const snapshot = parseSnapshot(legacyRaw);
+    if (snapshot) return { raw: legacyRaw, snapshot, unified: false };
+  }
+  return null;
+}
+
+async function clearKeyringUser(user) {
+  const r = await run('secret-tool', ['clear', 'service', KEYRING_SERVICE, 'username', user], { timeout: 15000 });
+  return r.ok ? { ok: true } : { ok: false, detail: (r.stderr || '').trim().slice(0, 200) || 'clear_failed' };
 }
 
 // 2.41.2+ 的 unified 登录条目优先于 legacy：先备份原文再清除，让应用回退到 legacy。
@@ -278,10 +302,8 @@ function parseSnapshot(raw) {
 
 async function currentEmail() {
   try {
-    const raw = await keyringRaw();
-    if (!raw) return null;
-    const s = parseSnapshot(raw);
-    return s && s.email ? s.email : null;
+    const cred = await currentCredential();
+    return cred && cred.snapshot.email ? cred.snapshot.email : null;
   } catch { return null; }
 }
 
@@ -339,9 +361,11 @@ async function waitNoApp(ms) {
   }
 }
 
-async function storeKeyring(buf) {
-  const r = await run('secret-tool', ['store', '--label', KEYRING_LABEL,
-    'service', KEYRING_SERVICE, 'username', KEYRING_USER], { input: buf, timeout: 15000 });
+async function storeKeyring(buf, unified = false) {
+  const user = unified ? KEYRING_UNIFIED_USER : KEYRING_USER;
+  const label = unified ? KEYRING_UNIFIED_LABEL : KEYRING_LABEL;
+  const r = await run('secret-tool', ['store', '--label', label,
+    'service', KEYRING_SERVICE, 'username', user], { input: buf, timeout: 15000 });
   return r.ok ? { ok: true } : { ok: false, detail: (r.stderr || '').trim().slice(0, 200) };
 }
 
@@ -384,7 +408,7 @@ async function launchApp() {
 
 let switching = null;
 
-// POST /switch：退出应用 → 备份并清除 unified keyring 条目 → 把目标快照写进 legacy keyring → 用那个令牌重启。顺序固定，且绝不 SIGKILL。
+// POST /switch：退出应用 → 按目标快照格式（unified:true / legacy）写回对应 keyring 条目并清除另一种 → 用那个令牌重启。顺序固定，且绝不 SIGKILL。
 async function switchByEmail(email) {
   const snap = readSnapshot(email);
   if (!snap) return { status: 400, body: { ok: false, error: 'no_token' } };
@@ -398,10 +422,17 @@ async function switchByEmail(email) {
       for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch { /* 已经退出 */ } }
       if (!(await waitNoApp(20000))) return { status: 500, body: { ok: false, error: 'quit_timeout' } };
     }
-    const cleared = await archiveAndClearUnified();
-    if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
-    const stored = await storeKeyring(snap.buf);
-    if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
+    if (snap.json.unified === true) {
+      const stored = await storeKeyring(snap.buf, true);
+      if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
+      const cleared = await clearKeyringUser(KEYRING_USER);
+      if (!cleared.ok) return { status: 500, body: { ok: false, error: 'legacy_clear_failed', detail: cleared.detail } };
+    } else {
+      const cleared = await archiveAndClearUnified();
+      if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
+      const stored = await storeKeyring(snap.buf, false);
+      if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
+    }
     const launched = await launchApp();
     if (!launched.ok) return { status: 500, body: { ok: false, error: 'launch_failed', detail: launched.detail } };
     return { status: 200, body: { ok: true, email, restarted: true } };
@@ -410,15 +441,15 @@ async function switchByEmail(email) {
   }
 }
 
-// POST /save：把 keyring 当前条目原样写成 tokens/<email>.json（0600）。
+// POST /save：把当前活动 keyring 条目（unified 优先，否则 legacy）原文写成 tokens/<email>.json（0600）。
 async function saveCurrent() {
-  const raw = await keyringRaw();
-  if (!raw) return { status: 409, body: { ok: false, error: 'no_current_token' } };
-  const s = parseSnapshot(raw);
+  const cred = await currentCredential();
+  if (!cred) return { status: 409, body: { ok: false, error: 'no_current_token' } };
+  const s = cred.snapshot;
   if (!s || !s.email || !s.token.refresh_token) return { status: 409, body: { ok: false, error: 'no_current_token' } };
   const file = snapshotFile(s.email);
   if (!file) return { status: 500, body: { ok: false, error: 'write_failed' } };
-  const buf = Buffer.from(raw, 'utf8');
+  const buf = Buffer.from(cred.raw, 'utf8');
   try {
     fs.mkdirSync(TOKENS_DIR, { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, buf, { mode: 0o600 });
@@ -503,13 +534,7 @@ const server = http.createServer(async (req, res) => {
   return json(res, 404, { ok: false, error: 'not_found', path: url.pathname });
 });
 
-try {
-  const archived = await archiveAndClearUnified();
-  if (!archived.ok) console.error(`[agprofd] unified keyring archive/clear failed: ${archived.detail || ''}`);
-} catch (e) {
-  console.error(`[agprofd] unified keyring archive/clear error: ${(e && e.message) || e}`);
-}
-
+// 启动时不动 keyring：应用当前可能正用 unified 或 legacy 条目，切换时再按目标快照格式处理。
 server.listen(PORT, '127.0.0.1', () => {
   const port = server.address().port;
   fs.writeFileSync(PORT_FILE, String(port) + '\n', { mode: 0o600 });
