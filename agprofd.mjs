@@ -173,17 +173,18 @@ async function runningNames() {
 }
 
 // ── 令牌快照（RT 直换）─────────────────────────────────────────────────────────
-// 契约：README.md §4。主账号登录态在 GNOME keyring（service=gemini
-// username=antigravity）；2.41.2+ 的 unified 条目 username=antigravity-unified
-// 优先于 legacy，agprof 在启动和切换前备份并清除它；tokens/<email>.json 是快照。
+// 契约：README.md §4。Antigravity 2.41.2 的 language_server 只读 legacy 条目
+// （service=gemini username=antigravity）；unified 条目仅作读取兜底并在写入前
+// 备份清除；agprof 始终把目标快照写进 legacy 条目；tokens/<email>.json 是快照。
 const TOKENS_DIR = path.join(ROOT, 'tokens');
 const KEYRING_SERVICE = 'gemini';
 const KEYRING_USER = 'antigravity';
 const KEYRING_UNIFIED_USER = 'antigravity-unified';
 const KEYRING_UNIFIED_LABEL = "Password for 'antigravity-unified' on 'gemini'";
 const KEYRING_LABEL = "Password for 'antigravity' on 'gemini'";
+const TOKEN_REFRESH_SKEW_MS = 120000; // 2 分钟内到期即预刷新
 const UNIFIED_BACKUPS_DIR = path.join(ROOT, 'unified-backups');
-const NO_PROXY_LIST = 'localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16';
+const NO_PROXY_LIST = 'localhost,127.0.0.1,::1,10.0.0.0/8,10.52.0.0/16,172.16.0.0/12,192.168.0.0/16';
 
 // config.env 由 install.sh 生成；fixture root 没有这个文件时走默认值。
 function readConfigEnv() {
@@ -201,6 +202,15 @@ const CONFIG = readConfigEnv();
 const APP_PATTERN = process.env.AGPROF_APP_PATTERN || CONFIG.AGPROF_APP_PATTERN || '/opt/antigravity/antigravity';
 const APP_BIN = process.env.AGPROF_BIN || CONFIG.AGPROF_BIN || path.join(os.homedir(), '.local', 'opt', 'antigravity', 'antigravity');
 const APP_PROXY = process.env.AGPROF_PROXY || CONFIG.AGPROF_PROXY || '';
+const OAUTH_TOKEN_URL = process.env.AGPROF_OAUTH_TOKEN_URL || CONFIG.AGPROF_OAUTH_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+// OAuth 客户端凭据不随仓库分发：从环境变量或 config.env 读取（缺失时刷新返回 refresh_failed/oauth_client_not_configured）。
+function oauthClient(prefix) {
+  return {
+    clientId: process.env[`AGPROF_OAUTH_${prefix}_CLIENT_ID`] || CONFIG[`AGPROF_OAUTH_${prefix}_CLIENT_ID`] || '',
+    clientSecret: process.env[`AGPROF_OAUTH_${prefix}_CLIENT_SECRET`] || CONFIG[`AGPROF_OAUTH_${prefix}_CLIENT_SECRET`] || '',
+  };
+}
+const OAUTH_CLIENTS = { unified: oauthClient('UNIFIED'), legacy: oauthClient('LEGACY') };
 
 // systemd 单元的进程环境只有 HOME/PATH/DBUS 这一小撮；keyring 需要总线地址，缺了就补默认值。
 function sessionEnv() {
@@ -242,27 +252,41 @@ async function keyringRaw() {
   return keyringRawOf(KEYRING_USER);
 }
 
-// 应用有 unified 条目就优先用 unified，否则回退 legacy；/save 保存当前活动条目原文。
+// 两条 keyring 条目里选 expiry 更新的作为当前凭据；相同或无效时优先 legacy。
 async function currentCredential() {
-  const unifiedRaw = await keyringRawOf(KEYRING_UNIFIED_USER);
-  if (unifiedRaw) {
-    const snapshot = parseSnapshot(unifiedRaw);
-    if (snapshot) return { raw: unifiedRaw, snapshot, unified: true };
-  }
   const legacyRaw = await keyringRawOf(KEYRING_USER);
+  const unifiedRaw = await keyringRawOf(KEYRING_UNIFIED_USER);
+  const candidates = [];
   if (legacyRaw) {
     const snapshot = parseSnapshot(legacyRaw);
-    if (snapshot) return { raw: legacyRaw, snapshot, unified: false };
+    if (snapshot) candidates.push({ raw: legacyRaw, snapshot, unified: false, exp: expiryMs(snapshot) });
   }
-  return null;
+  if (unifiedRaw) {
+    const snapshot = parseSnapshot(unifiedRaw);
+    if (snapshot) candidates.push({ raw: unifiedRaw, snapshot, unified: true, exp: expiryMs(snapshot) });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => (b.exp - a.exp) || (a.unified === b.unified ? 0 : (a.unified ? 1 : -1)));
+  const best = candidates[0];
+  return { raw: best.raw, snapshot: best.snapshot, unified: best.unified };
+}
+
+function expiryMs(snapshot) {
+  const raw = snapshot && snapshot.token ? snapshot.token.expiry : null;
+  const t = Date.parse(raw);
+  return Number.isNaN(t) ? -Infinity : t;
 }
 
 async function clearKeyringUser(user) {
   const r = await run('secret-tool', ['clear', 'service', KEYRING_SERVICE, 'username', user], { timeout: 15000 });
-  return r.ok ? { ok: true } : { ok: false, detail: (r.stderr || '').trim().slice(0, 200) || 'clear_failed' };
+  if (r.ok) return { ok: true };
+  // secret-tool clear 对不存在的条目会非零退出；确认确实没有残留就算清干净。
+  const lookup = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', user], { timeout: 15000 });
+  if (lookup.ok && !lookup.stdout.trim()) return { ok: true };
+  return { ok: false, detail: (r.stderr || '').trim().slice(0, 200) || 'clear_failed' };
 }
 
-// 2.41.2+ 的 unified 登录条目优先于 legacy：先备份原文再清除，让应用回退到 legacy。
+// unified 条目不属于语言服务器读取的主账号路径：先备份原文再清除，写入统一落到 legacy。
 async function archiveAndClearUnified() {
   const r = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', KEYRING_UNIFIED_USER], { timeout: 15000 });
   if (!r.ok || !r.stdout.trim()) return { ok: true, had: false };
@@ -319,10 +343,78 @@ function readSnapshot(email) {
   if (!file) return null;
   try {
     const buf = fs.readFileSync(file);
-    const s = parseSnapshot(buf.toString('utf8'));
+    const raw = buf.toString('utf8');
+    const s = parseSnapshot(raw);
     if (!s || !s.token.refresh_token) return null;
-    return { ...s, buf, file, size: buf.length };
+    return { ...s, raw, snapshot: s, buf, file, size: buf.length };
   } catch { return null; }
+}
+
+async function refreshTargetSnapshot(snap) {
+  const snapshot0 = snap && (snap.snapshot || snap);
+  const token = snapshot0 && snapshot0.token;
+  if (!token) return { ok: false, error: 'refresh_failed', detail: 'invalid_response' };
+  const exp = expiryMs(snapshot0);
+  const needsRefresh = !token.access_token || !Number.isFinite(exp) || (exp - Date.now() <= TOKEN_REFRESH_SKEW_MS);
+  if (!needsRefresh) return { ok: true, raw: snap.raw, snapshot: snapshot0, refreshed: false };
+  const rt = token.refresh_token;
+  if (!rt) return { ok: false, error: 'refresh_failed', detail: 'no_refresh_token' };
+  const client = snap.json && snap.json.unified === true ? OAUTH_CLIENTS.unified : OAUTH_CLIENTS.legacy;
+  if (!client.clientId || !client.clientSecret) return { ok: false, error: 'refresh_failed', detail: 'oauth_client_not_configured' };
+  const form = new URLSearchParams({
+    grant_type: 'refresh_token',
+    client_id: client.clientId,
+    client_secret: client.clientSecret,
+    refresh_token: rt,
+  }).toString();
+  let host = '';
+  try { host = new URL(OAUTH_TOKEN_URL).hostname; } catch { host = ''; }
+  const local = host === '127.0.0.1' || host === 'localhost';
+  const argv = ['-sS', '--max-time', '20', '-X', 'POST',
+    '-H', 'Content-Type: application/x-www-form-urlencoded',
+    '--data-binary', '@-', '-w', '\n%{http_code}'];
+  if (local) argv.push('--noproxy', '*');
+  else if (APP_PROXY) argv.push('--proxy', APP_PROXY);
+  argv.push(OAUTH_TOKEN_URL);
+  const r = await run('curl', argv, { input: Buffer.from(form, 'utf8'), timeout: 25000 });
+  const out = r.stdout || '';
+  const nl = out.lastIndexOf('\n');
+  const status = nl >= 0 ? Number(out.slice(nl + 1).trim()) : NaN;
+  const body = nl >= 0 ? out.slice(0, nl) : out;
+  if (!Number.isFinite(status) || (!r.ok && status === 0)) {
+    return { ok: false, error: 'refresh_failed', detail: 'network_error' };
+  }
+  if (status !== 200) return { ok: false, error: 'refresh_failed', detail: `http_${status}` };
+  let resp;
+  try { resp = JSON.parse(body); } catch { return { ok: false, error: 'refresh_failed', detail: 'invalid_response' }; }
+  const access = resp && typeof resp.access_token === 'string' ? resp.access_token : '';
+  if (!access) return { ok: false, error: 'refresh_failed', detail: 'invalid_response' };
+  const newJson = JSON.parse(JSON.stringify(snap.json));
+  newJson.token.access_token = access;
+  const expiresIn = Number(resp.expires_in);
+  const ttlSec = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600;
+  newJson.token.expiry = new Date(Date.now() + ttlSec * 1000).toISOString();
+  if (typeof resp.refresh_token === 'string' && resp.refresh_token) newJson.token.refresh_token = resp.refresh_token;
+  const raw = JSON.stringify(newJson);
+  try {
+    fs.mkdirSync(TOKENS_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(snap.file, raw, { mode: 0o600 });
+    fs.chmodSync(snap.file, 0o600);
+  } catch { return { ok: false, error: 'refresh_failed', detail: 'write_failed' }; }
+  const snapshot = parseSnapshot(raw);
+  if (!snapshot) return { ok: false, error: 'refresh_failed', detail: 'invalid_response' };
+  return { ok: true, raw, snapshot, refreshed: true };
+}
+
+function persistSnapshot(email, raw) {
+  const file = snapshotFile(email);
+  if (!file) return { ok: false };
+  try {
+    fs.mkdirSync(TOKENS_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, Buffer.from(raw, 'utf8'), { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    return { ok: true, file, size: Buffer.byteLength(raw, 'utf8') };
+  } catch { return { ok: false }; }
 }
 
 function listAccounts(current) {
@@ -408,7 +500,7 @@ async function launchApp() {
 
 let switching = null;
 
-// POST /switch：退出应用 → 按目标快照格式（unified:true / legacy）写回对应 keyring 条目并清除另一种 → 用那个令牌重启。顺序固定，且绝不 SIGKILL。
+// POST /switch：刷新目标快照 → 退出应用 → 清 unified → 把目标原文写进 legacy 条目并重启。顺序固定，且绝不 SIGKILL。
 async function switchByEmail(email) {
   const snap = readSnapshot(email);
   if (!snap) return { status: 400, body: { ok: false, error: 'no_token' } };
@@ -417,22 +509,22 @@ async function switchByEmail(email) {
   if (switching) return { status: 409, body: { ok: false, error: 'switch_in_progress', target: switching } };
   switching = email;
   try {
+    const refreshed = await refreshTargetSnapshot(snap);
+    if (!refreshed.ok) return { status: 502, body: { ok: false, error: 'refresh_failed', detail: refreshed.detail } };
+    // 切走前先把当前活动条目（应用刷新后的最新令牌/轮换后的 refresh_token）落盘，避免旧快照反写丢登录态。
+    const cred = await currentCredential();
+    if (cred && cred.snapshot && cred.snapshot.email && cred.snapshot.token.refresh_token) {
+      persistSnapshot(cred.snapshot.email, cred.raw);
+    }
     const pids = await appPids();
     if (pids.length) {
       for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch { /* 已经退出 */ } }
       if (!(await waitNoApp(20000))) return { status: 500, body: { ok: false, error: 'quit_timeout' } };
     }
-    if (snap.json.unified === true) {
-      const stored = await storeKeyring(snap.buf, true);
-      if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
-      const cleared = await clearKeyringUser(KEYRING_USER);
-      if (!cleared.ok) return { status: 500, body: { ok: false, error: 'legacy_clear_failed', detail: cleared.detail } };
-    } else {
-      const cleared = await archiveAndClearUnified();
-      if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
-      const stored = await storeKeyring(snap.buf, false);
-      if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
-    }
+    const cleared = await archiveAndClearUnified();
+    if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
+    const stored = await storeKeyring(Buffer.from(refreshed.raw, 'utf8'), false);
+    if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
     const launched = await launchApp();
     if (!launched.ok) return { status: 500, body: { ok: false, error: 'launch_failed', detail: launched.detail } };
     return { status: 200, body: { ok: true, email, restarted: true } };
@@ -441,21 +533,19 @@ async function switchByEmail(email) {
   }
 }
 
-// POST /save：把当前活动 keyring 条目（unified 优先，否则 legacy）原文写成 tokens/<email>.json（0600）。
+// POST /save：把当前凭据原文写成 tokens/<email>.json（0600），并镜像到 legacy 条目、备份清空 unified。
 async function saveCurrent() {
   const cred = await currentCredential();
   if (!cred) return { status: 409, body: { ok: false, error: 'no_current_token' } };
   const s = cred.snapshot;
   if (!s || !s.email || !s.token.refresh_token) return { status: 409, body: { ok: false, error: 'no_current_token' } };
-  const file = snapshotFile(s.email);
-  if (!file) return { status: 500, body: { ok: false, error: 'write_failed' } };
-  const buf = Buffer.from(cred.raw, 'utf8');
-  try {
-    fs.mkdirSync(TOKENS_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, buf, { mode: 0o600 });
-    fs.chmodSync(file, 0o600);
-  } catch { return { status: 500, body: { ok: false, error: 'write_failed' } }; }
-  return { status: 200, body: { ok: true, email: s.email, size: buf.length } };
+  const saved = persistSnapshot(s.email, cred.raw);
+  if (!saved.ok) return { status: 500, body: { ok: false, error: 'write_failed' } };
+  const stored = await storeKeyring(Buffer.from(cred.raw, 'utf8'), false);
+  if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
+  const cleared = await archiveAndClearUnified();
+  if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
+  return { status: 200, body: { ok: true, email: s.email, size: saved.size } };
 }
 
 
@@ -534,7 +624,7 @@ const server = http.createServer(async (req, res) => {
   return json(res, 404, { ok: false, error: 'not_found', path: url.pathname });
 });
 
-// 启动时不动 keyring：应用当前可能正用 unified 或 legacy 条目，切换时再按目标快照格式处理。
+// 启动时不动 keyring：应用当前可能正用 unified 或 legacy 条目，切换时刷新目标并只写 legacy 条目。
 server.listen(PORT, '127.0.0.1', () => {
   const port = server.address().port;
   fs.writeFileSync(PORT_FILE, String(port) + '\n', { mode: 0o600 });

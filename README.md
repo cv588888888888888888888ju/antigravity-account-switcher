@@ -17,7 +17,7 @@ In-app account switcher for **Antigravity (Gemini desktop client)** on Linux —
 
 ## §1 工作原理
 
-Antigravity 在 Linux 上将主账号登录态存放在 GNOME Keyring。legacy 条目是 `service=gemini`、`username=antigravity`；Antigravity 2.41.2+ 新增了优先于 legacy 的 unified 条目 `username=antigravity-unified`。agprof 同时支持 unified 与 legacy 两种格式的 `tokens/<email>.json` 快照：`/save` 保存当前活动条目原文（unified 快照保留 `"unified": true`）；`/switch` 按目标快照是否 `unified:true` 写回对应 Keyring 条目并清除另一种（legacy 目标先把 unified 条目原文备份到 `unified-backups/` 再清除）。启动时不改动 Keyring。`plugin-secrets.json` 是插件 OAuth 存储，不是主账号登录态。
+Antigravity 在 Linux 上将主账号登录态存放在 GNOME Keyring。legacy 条目是 `service=gemini`、`username=antigravity`；Antigravity 2.41.2 的 language_server 实际只读取 legacy 条目，不读取 `username=antigravity-unified`。agprof 始终把目标快照写入 legacy 条目，并在写入前将 unified 条目原文备份到 `unified-backups/` 再清除。`tokens/<email>.json` 保留 unified 与 legacy 两种格式（unified 快照含 `"unified": true`）；检测当前账号时同时看两条目并取 `token.expiry` 较新者（相同或无效时优先 legacy）。`/switch` 在改动任何状态前先刷新目标快照的过期/临期 access_token（按快照是否 `unified:true` 选择对应 OAuth client；refresh_token 与 client_secret 走 curl stdin，不进 argv/日志；失败返回 502 `refresh_failed` 且不改 keyring、不杀应用）。`/save` 把当前凭据原文保存为快照并镜像到 legacy 条目、备份清空 unified 条目。启动时不改动 Keyring。`plugin-secrets.json` 是插件 OAuth 存储，不是主账号登录态。
 
 本项目由 4 个轻量组件组成：
 
@@ -40,23 +40,24 @@ sequenceDiagram
     U->>UI: 点「切换」并确认
     UI->>D: POST /switch {email}
     D->>A: SIGTERM（优雅退出）
-    D->>K: 按快照格式写对应 keyring 条目并清另一种
+    D->>K: 备份清空 unified → 写 legacy 条目
     D->>A: systemd-run --user 重新拉起
     A->>K: 读取目标条目 → 已是目标账号
 ```
 
 切号流程（顺序固定）：
-1. 通过 `pgrep -f` 定位运行中的 Antigravity 主进程，发送 `SIGTERM` 优雅退出（超时返回 `quit_timeout`，**不发送 `SIGKILL`**）；
-2. 按目标快照是否 `unified:true` 选择目标条目：目标为 legacy 时先把现有 unified 条目原文备份到 `unified-backups/unified-<timestamp>.json`（`0600`）并清除，再写 legacy 条目；目标为 unified 时写 `username=antigravity-unified` 并清除 legacy 条目；
-3. 通过 `secret-tool store` 将本地 `tokens/<email>.json` 快照原样写回对应的 GNOME Keyring 条目；
-4. 使用 `systemd-run --user`（或 `setsid` 回退）独立拉起 Antigravity，避免与守护服务同 cgroup 连坐重启。
+1. 若目标快照的 `access_token` 缺失、`expiry` 缺失/不可解析或距到期 ≤2 分钟，先用 `curl` 向 OAuth token endpoint 刷新（按 `unified` 标志选 client；失败立即返回 502 `refresh_failed`，此时不改 keyring、不杀应用）；刷新成功后更新 `tokens/<email>.json`（0600）；
+2. 先把当前活动凭据原文落盘为对应账号快照，避免切走时丢失应用刷新后的令牌；
+3. 通过 `pgrep -f` 定位运行中的 Antigravity 主进程，发送 `SIGTERM` 优雅退出（超时返回 `quit_timeout`，**不发送 `SIGKILL`**）；
+4. 先把现有 unified 条目原文备份到 `unified-backups/unified-<timestamp>.json`（`0600`）并清除，再通过 `secret-tool store` 将（可能已刷新的）目标快照原文写入 legacy 条目 `username=antigravity`；无论目标快照是否含 `unified:true`，绝不写 unified 条目；
+5. 使用 `systemd-run --user`（或 `setsid` 回退）独立拉起 Antigravity，避免与守护服务同 cgroup 连坐重启。
 
 ---
 
 ## §2 环境依赖
 
 - **操作系统**：Linux（桌面会话需包含已解锁的 GNOME Keyring / `libsecret`）
-- **工具**：`secret-tool`、`pgrep`、`systemd` 用户会话（`systemctl --user`）
+- **工具**：`secret-tool`、`pgrep`、`curl`、`systemd` 用户会话（`systemctl --user`）
 - **Node.js**：`>= 20`（内置 `WebSocket` 与 ESM 支持）
 - **Antigravity**：启动时带有 `--remote-debugging-port=0`（可使用安装脚本生成的桌面入口启动）
 
@@ -100,9 +101,9 @@ systemctl --user start agprof-inject.service
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | `GET` | `/health` | 否 | 返回 `{ok, pid, port, version}` |
-| `GET` | `/accounts` | 是 | 返回 `{ok, current, accounts: [{email, savedAt, expiry, size, current}]}`；`current` 取当前活动 Keyring 条目（unified 优先，否则 legacy） |
-| `POST` | `/save` | 是 | 读取当前活动 GNOME Keyring 条目（unified 优先，否则 legacy）原文并保存为 `tokens/<email>.json`（`0600`，保留 `unified:true`） |
-| `POST` | `/switch` | 是 | body `{"email":"<目标邮箱>"}`；执行退出 → 按目标快照格式写对应 keyring 条目并清另一种 → 重启 |
+| `GET` | `/accounts` | 是 | 返回 `{ok, current, accounts: [{email, savedAt, expiry, size, current}]}`；`current` 取 legacy/unified 两条目中 `token.expiry` 较新者的 `id_token_email`（相同或无效时优先 legacy） |
+| `POST` | `/save` | 是 | 读取当前凭据原文并保存为 `tokens/<email>.json`（`0600`，保留 `unified:true`），镜像到 legacy 条目，备份并清空 unified 条目 |
+| `POST` | `/switch` | 是 | body `{"email":"<目标邮箱>"}`；先刷新目标快照（失败 502）→ 退出应用 → 备份清空 unified → 只写 legacy 条目 → 重启 |
 | `GET` | `/profiles` | 是 | Legacy 保留：读取 `profiles.tsv` 隔离配置 |
 | `POST` | `/stop` | 是 | Legacy 保留：停止旧版 active profile 实例 |
 
@@ -111,7 +112,9 @@ systemctl --user start agprof-inject.service
 - `400 no_token`：目标邮箱没有对应的令牌快照或缺少 `refresh_token`
 - `409 already_current`：目标邮箱已是当前登录账号
 - `409 switch_in_progress`：已有切换任务在执行中
-- `500 quit_timeout` / `unified_clear_failed` / `legacy_clear_failed` / `store_failed` / `launch_failed`：退出超时 / 备份或清除 unified 条目失败 / 切到 unified 快照时清除 legacy 条目失败 / 写入凭据失败 / 启动失败
+- `502 refresh_failed`：目标快照刷新失败（`detail` 只含 `http_<status>` / `network_error` / `invalid_response` / `write_failed` / `no_refresh_token` / `oauth_client_not_configured`，不含令牌）；不改 keyring/快照、不杀应用
+- **令牌刷新凭据配置**：仓库不包含 OAuth 客户端凭据；自动刷新需要从 Antigravity 2.41.2 客户端取得并在 `config.env`（或环境变量）设置 `AGPROF_OAUTH_UNIFIED_CLIENT_ID`、`AGPROF_OAUTH_UNIFIED_CLIENT_SECRET`、`AGPROF_OAUTH_LEGACY_CLIENT_ID`、`AGPROF_OAUTH_LEGACY_CLIENT_SECRET`。未配置时 `access_token` 未过期的快照仍可正常切换，过期快照返回 502 `oauth_client_not_configured`。
+- `500 quit_timeout` / `unified_clear_failed` / `store_failed` / `launch_failed`：退出超时 / 备份或清除 unified 条目失败 / 写入凭据失败 / 启动失败
 
 ---
 
@@ -127,7 +130,7 @@ systemctl --user start agprof-inject.service
 
 - **仅限本机回环**：`agprofd.mjs` 只监听 `127.0.0.1`，所有状态读写接口均受随机 24 字节 hex token 保护。
 - **最小权限落盘**：`daemon/`、`run/`、`tokens/`、`unified-backups/` 目录权限为 `0700`，`daemon/token`、`tokens/*.json` 与 `unified-backups/*.json` 文件权限为 `0600`。
-- **不打印凭据**：`access_token` / `refresh_token` 仅通过 stdin 传递给 `secret-tool`，不会出现在命令行参数、日志或接口返回值中。
+- **不打印凭据**：`access_token` / `refresh_token` 写 keyring 时仅通过 stdin 传递给 `secret-tool`；令牌刷新时 `refresh_token` / `client_secret` 仅通过 stdin 作为 curl 表单体，不会出现在命令行参数、日志或接口返回值中。
 - **请勿提交运行态文件**：`.gitignore` 已默认排除 `tokens/`、`daemon/`、`config.env`、`profiles/`、`run/`、`logs/`、`backups/`、`unified-backups/` 等目录与文件。
 - **优雅退出**：切号时仅向目标进程发送 `SIGTERM`，超时放弃且不写入 keyring，避免损坏登录态或引发强杀。
 
@@ -149,7 +152,7 @@ systemctl --user start agprof-inject.service
 ## §8 已知限制
 
 - 仅在 Linux + GNOME Keyring + Antigravity Electron/Chromium 环境下验证；客户端升级后如果账户页 DOM 结构变化，UI 锚点可能需同步调整（未命中时降级至隐藏 fallback 节点，不影响客户端使用）。
-- 2.41.2+ 的 unified 与 legacy 条目都支持：`/save` 按当前活动条目保存为对应格式快照（unified 快照带 `"unified": true`），`/switch` 按快照格式写回对应条目并清除另一种；启动时不改动 Keyring。
+- 2.41.2 的 language_server 只读 legacy 条目：`/save` 与 `/switch` 总是把可用凭据写入 legacy 条目并备份清空 unified 条目；unified 格式快照仍受支持（`unified: true` 只决定刷新时选用哪个 OAuth client）。`/switch` 会自动刷新已过期/临期的 `access_token`；刷新失败必须先在面板上重新登录该账号并保存新快照。测试可用 `AGPROF_OAUTH_TOKEN_URL` 或 `config.env` 同名键覆盖 OAuth endpoint。
 - 若 Antigravity 未带 `--remote-debugging-port=0` 启动，`inject.js` 无法建立 CDP 连接。
 - `agprof` CLI 保留了旧版按 `$HOME` 隔离的多 profile 实现，与当前的 RT 令牌直换模型独立共存。
 
