@@ -6,6 +6,13 @@ In-app account switcher for **Antigravity (Gemini desktop client)** on Linux —
 
 在 Linux 下为 **Antigravity（Gemini 桌面客户端）** 的「设置 → 账户」页注入一键切号区块，通过 GNOME Keyring **RT（`refresh_token`）令牌直换**实现免重新登录切号，会话数据与主目录保持不变。
 
+<p align="center">
+  <img src="docs/screenshots/accounts.png" alt="注入后的「设置 → 账户」页：切换账号区块" width="760">
+</p>
+
+> [!NOTE]
+> 截图均为示意：邮箱、时间、令牌大小都是占位数据（`*@example.com`），宿主页面为仿制。截图由 [`docs/screenshots/render.py`](docs/screenshots/render.py) 加载真实的 `ui/agprof-ui.js` 并 mock 掉 daemon 接口生成，UI 改版后执行 `python3 docs/screenshots/render.py` 即可重新出图（需要 `pip install playwright`）。
+
 ---
 
 ## §1 工作原理
@@ -22,6 +29,22 @@ Antigravity 在 Linux 上将主账号登录态存放在 GNOME Keyring。legacy �
 | `agprof-boot` | `systemd --user` 单元入口，托管 `agprofd.mjs` 与 `inject.js` |
 | `agprof-gui` | 桌面入口启动器，以当前 `$HOME` 和 `--remote-debugging-port=0` 启动 Antigravity |
 | `agprof` | 旧版按 `$HOME` 隔离的多 profile CLI（保留供参考） |
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant UI as 账户页区块<br/>(agprof-ui.js)
+    participant D as agprofd.mjs<br/>(127.0.0.1:47831)
+    participant K as GNOME Keyring
+    participant A as Antigravity
+    U->>UI: 点「切换」并确认
+    UI->>D: POST /switch {email}
+    D->>A: SIGTERM（优雅退出）
+    D->>K: 备份并清除 unified 条目
+    D->>K: secret-tool store tokens/<email>.json
+    D->>A: systemd-run --user 重新拉起
+    A->>K: 读取 legacy 条目 → 已是目标账号
+```
 
 切号流程（顺序固定）：
 1. 通过 `pgrep -f` 定位运行中的 Antigravity 主进程，发送 `SIGTERM` 优雅退出（超时返回 `quit_timeout`，**不发送 `SIGKILL`**）；
@@ -64,6 +87,10 @@ systemctl --user start agprof-inject.service
 3. 首次登录某账号后，点击右上角 **「保存当前账号令牌」**，将其快照保存至 `tokens/<email>.json`（权限 `0600`）。
 4. 退出当前账号并登录另一个账号，同样点击 **「保存当前账号令牌」**。
 5. 之后只需点击对应邮箱旁的 **「切换」** 并确认，应用会自动优雅退出、替换令牌并重启进入目标账号。
+
+| ① 首次使用：还没有快照 | ② 点「切换」后二次确认 | ③ 切换中，应用即将重启 |
+|---|---|---|
+| ![空状态](docs/screenshots/empty.png) | ![确认切换](docs/screenshots/confirm.png) | ![切换中](docs/screenshots/switching.png) |
 
 ---
 
