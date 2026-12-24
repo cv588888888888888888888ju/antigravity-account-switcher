@@ -173,9 +173,9 @@ async function runningNames() {
 }
 
 // ── 令牌快照（RT 直换）─────────────────────────────────────────────────────────
-// 契约：README.md §4。Antigravity 2.41.2 的 language_server 只读 legacy 条目
-// （service=gemini username=antigravity）；unified 条目仅作读取兜底并在写入前
-// 备份清除；agprof 始终把目标快照写进 legacy 条目；tokens/<email>.json 是快照。
+// 契约：README.md §4。Antigravity 2.41.2 的 language_server 读取 GNOME keyring 的
+// unified 条目（service=gemini username=antigravity-unified）；unified 为主、
+// legacy 条目（username=antigravity）作为镜像兜底；tokens/<email>.json 是快照。
 const TOKENS_DIR = path.join(ROOT, 'tokens');
 const KEYRING_SERVICE = 'gemini';
 const KEYRING_USER = 'antigravity';
@@ -252,23 +252,19 @@ async function keyringRaw() {
   return keyringRawOf(KEYRING_USER);
 }
 
-// 两条 keyring 条目里选 expiry 更新的作为当前凭据；相同或无效时优先 legacy。
+// unified 条目永远是权威：先读 unified，缺失或不可解析时才 fallback legacy；不比较 expiry。
 async function currentCredential() {
-  const legacyRaw = await keyringRawOf(KEYRING_USER);
   const unifiedRaw = await keyringRawOf(KEYRING_UNIFIED_USER);
-  const candidates = [];
-  if (legacyRaw) {
-    const snapshot = parseSnapshot(legacyRaw);
-    if (snapshot) candidates.push({ raw: legacyRaw, snapshot, unified: false, exp: expiryMs(snapshot) });
-  }
   if (unifiedRaw) {
     const snapshot = parseSnapshot(unifiedRaw);
-    if (snapshot) candidates.push({ raw: unifiedRaw, snapshot, unified: true, exp: expiryMs(snapshot) });
+    if (snapshot) return { raw: unifiedRaw, snapshot, unified: true };
   }
-  if (!candidates.length) return null;
-  candidates.sort((a, b) => (b.exp - a.exp) || (a.unified === b.unified ? 0 : (a.unified ? 1 : -1)));
-  const best = candidates[0];
-  return { raw: best.raw, snapshot: best.snapshot, unified: best.unified };
+  const legacyRaw = await keyringRawOf(KEYRING_USER);
+  if (legacyRaw) {
+    const snapshot = parseSnapshot(legacyRaw);
+    if (snapshot) return { raw: legacyRaw, snapshot, unified: false };
+  }
+  return null;
 }
 
 function expiryMs(snapshot) {
@@ -286,7 +282,7 @@ async function clearKeyringUser(user) {
   return { ok: false, detail: (r.stderr || '').trim().slice(0, 200) || 'clear_failed' };
 }
 
-// unified 条目不属于语言服务器读取的主账号路径：先备份原文再清除，写入统一落到 legacy。
+// 保留定义供兼容，不得在 /switch、/save 或启动路径调用。
 async function archiveAndClearUnified() {
   const r = await run('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'username', KEYRING_UNIFIED_USER], { timeout: 15000 });
   if (!r.ok || !r.stdout.trim()) return { ok: true, had: false };
@@ -500,7 +496,7 @@ async function launchApp() {
 
 let switching = null;
 
-// POST /switch：刷新目标快照 → 退出应用 → 清 unified → 把目标原文写进 legacy 条目并重启。顺序固定，且绝不 SIGKILL。
+// POST /switch：刷新目标快照 → 保存当前快照 → 退出应用 → 写 unified 条目并镜像 legacy → 重启。顺序固定，且绝不 SIGKILL。
 async function switchByEmail(email) {
   const snap = readSnapshot(email);
   if (!snap) return { status: 400, body: { ok: false, error: 'no_token' } };
@@ -521,10 +517,10 @@ async function switchByEmail(email) {
       for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch { /* 已经退出 */ } }
       if (!(await waitNoApp(20000))) return { status: 500, body: { ok: false, error: 'quit_timeout' } };
     }
-    const cleared = await archiveAndClearUnified();
-    if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
-    const stored = await storeKeyring(Buffer.from(refreshed.raw, 'utf8'), false);
+    const stored = await storeKeyring(Buffer.from(refreshed.raw, 'utf8'), true);
     if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
+    const mirrored = await storeKeyring(Buffer.from(refreshed.raw, 'utf8'), false);
+    if (!mirrored.ok) console.warn('legacy mirror failed:', mirrored.detail);
     const launched = await launchApp();
     if (!launched.ok) return { status: 500, body: { ok: false, error: 'launch_failed', detail: launched.detail } };
     return { status: 200, body: { ok: true, email, restarted: true } };
@@ -533,7 +529,7 @@ async function switchByEmail(email) {
   }
 }
 
-// POST /save：把当前凭据原文写成 tokens/<email>.json（0600），并镜像到 legacy 条目、备份清空 unified。
+// POST /save：把当前凭据原文写成 tokens/<email>.json（0600），写入 unified 条目并镜像到 legacy 条目。
 async function saveCurrent() {
   const cred = await currentCredential();
   if (!cred) return { status: 409, body: { ok: false, error: 'no_current_token' } };
@@ -541,10 +537,10 @@ async function saveCurrent() {
   if (!s || !s.email || !s.token.refresh_token) return { status: 409, body: { ok: false, error: 'no_current_token' } };
   const saved = persistSnapshot(s.email, cred.raw);
   if (!saved.ok) return { status: 500, body: { ok: false, error: 'write_failed' } };
-  const stored = await storeKeyring(Buffer.from(cred.raw, 'utf8'), false);
+  const stored = await storeKeyring(Buffer.from(cred.raw, 'utf8'), true);
   if (!stored.ok) return { status: 500, body: { ok: false, error: 'store_failed', detail: stored.detail } };
-  const cleared = await archiveAndClearUnified();
-  if (!cleared.ok) return { status: 500, body: { ok: false, error: 'unified_clear_failed', detail: cleared.detail } };
+  const mirrored = await storeKeyring(Buffer.from(cred.raw, 'utf8'), false);
+  if (!mirrored.ok) console.warn('legacy mirror failed:', mirrored.detail);
   return { status: 200, body: { ok: true, email: s.email, size: saved.size } };
 }
 
@@ -624,7 +620,7 @@ const server = http.createServer(async (req, res) => {
   return json(res, 404, { ok: false, error: 'not_found', path: url.pathname });
 });
 
-// 启动时不动 keyring：应用当前可能正用 unified 或 legacy 条目，切换时刷新目标并只写 legacy 条目。
+// 启动时不清 keyring：切换时刷新目标并写 unified 条目（legacy 为镜像）。
 server.listen(PORT, '127.0.0.1', () => {
   const port = server.address().port;
   fs.writeFileSync(PORT_FILE, String(port) + '\n', { mode: 0o600 });
